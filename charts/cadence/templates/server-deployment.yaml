@@ -1,106 +1,455 @@
-{{- $dot := . }}
-{{- range $service := (list "frontend" "history" "matching" "worker") }}
-{{- $serviceCfg := index $.Values $service -}}
+{{- range $serviceName := (list "frontend" "history" "matching" "worker") }}
+{{- $service := index $.Values $serviceName }}
+{{- $dbDriver := $.Values.config.persistence.database.driver }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: cadence-{{ $service }}
+  name: {{ include "cadence.fullname" $ }}-{{ $serviceName }}
   labels:
-    app: cadence
-    component: {{ $service }}
-    {{- include "cadence.commonlabels" $dot | nindent 4 }}
+    {{- include "cadence.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $serviceName }}
 spec:
-  replicas: {{ $serviceCfg.replicas }}
+  replicas: {{ $service.replicas }}
+  {{- with $service.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
-      app: cadence
-      component: {{ $service }}
+      {{- include "cadence.serviceLabels" (dict "serviceName" $serviceName "Values" $.Values "Chart" $.Chart "Release" $.Release) | indent 6 }}
   template:
     metadata:
+      {{- $servicePodAnnotations := $service.podAnnotations | default dict }}
+      {{- if $servicePodAnnotations }}
+      annotations:
+        {{- toYaml $servicePodAnnotations | nindent 8 }}
+      {{- end }}
       labels:
-        app: cadence
-        component: {{ $service }}
+        {{- include "cadence.labels" $ | nindent 8 }}
+        {{- with $service.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        app.kubernetes.io/component: {{ $serviceName }}
     spec:
+      {{- if $.Values.serviceAccount.create }}
+      serviceAccountName: {{ include "cadence.serviceAccountName" $ }}
+      {{- end }}
+      {{- $globalImagePullSecrets := $.Values.global.imagePullSecrets | default list }}
+      {{- $serviceImagePullSecrets := $service.image.imagePullSecrets | default list }}
+      {{- $mergedImagePullSecrets := concat $globalImagePullSecrets $serviceImagePullSecrets }}
+      {{- if $mergedImagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml $mergedImagePullSecrets | nindent 8 }}
+      {{- end }}
+      {{- $globalPriorityClassName := $.Values.global.priorityClassName | default "" }}
+      {{- $servicePriorityClassName := $service.priorityClassName | default $globalPriorityClassName }}
+      {{- if $servicePriorityClassName }}
+      priorityClassName: {{ $servicePriorityClassName }}
+      {{- end }}
+      {{- $globalPodSecurityContext := $.Values.global.podSecurityContext | default dict }}
+      {{- $servicePodSecurityContext := $service.podSecurityContext | default $globalPodSecurityContext }}
+      {{- if $servicePodSecurityContext }}
+      securityContext:
+        {{- toYaml $servicePodSecurityContext | nindent 8 }}
+      {{- end }}
+      {{- $globalNodeSelector := $.Values.global.nodeSelector | default dict }}
+      {{- $serviceNodeSelector := $service.nodeSelector | default $globalNodeSelector }}
+      {{- if $serviceNodeSelector }}
+      nodeSelector:
+        {{- toYaml $serviceNodeSelector | nindent 8 }}
+      {{- end }}
+      {{- $globalAffinity := $.Values.global.affinity | default dict }}
+      {{- $serviceAffinity := $service.affinity | default $globalAffinity }}
+      {{- if $serviceAffinity }}
+      affinity:
+        {{- toYaml $serviceAffinity | nindent 8 }}
+      {{- end }}
+      {{- $globalTolerations := $.Values.global.tolerations | default list }}
+      {{- $serviceTolerations := $service.tolerations | default $globalTolerations }}
+      {{- if $serviceTolerations }}
+      tolerations:
+        {{- toYaml $serviceTolerations | nindent 8 }}
+      {{- end }}
+      {{- $globalTopologySpreadConstraints := $.Values.global.topologySpreadConstraints | default list }}
+      {{- $serviceTopologySpreadConstraints := $service.topologySpreadConstraints | default $globalTopologySpreadConstraints }}
+      {{- if $serviceTopologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml $serviceTopologySpreadConstraints | nindent 8 }}
+      {{- end }}
       initContainers:
-        - name: wait-for-schema
-          image: {{ $serviceCfg.image.repository }}:{{ $serviceCfg.image.tag }}
-          imagePullPolicy: Always
-          command: ["sh", "-c", "
-      until cqlsh $CASSANDRA_ENDPOINT 9042 -e \"
-        USE cadence;
-        SELECT curr_version FROM schema_version WHERE keyspace_name = 'cadence';\" | grep -q {{ $.Values.cassandra.schema.version }} &&
-      cqlsh  $CASSANDRA_ENDPOINT 9042 -e \"
-        USE cadence_visibility;
-        SELECT curr_version FROM schema_version WHERE keyspace_name = 'cadence_visibility';\" | grep -q {{ $.Values.cassandra.schema.visibility_version }};
-      do
-        echo waiting for both cadence and cadence_visibility schema setup;
-        sleep 10;
-      done"]
-          env:
-            - name: CASSANDRA_ENDPOINT
-              value: {{ include "cassandra.endpoint" $dot }}
+      {{- if and $.Values.cloudSqlProxy.enabled $.Values.cloudSqlProxy.initContainer }}
+      - {{- toYaml $.Values.cloudSqlProxy.initContainer | nindent 8 }}
+      {{- end }}
+      - name: extract-schema-versions
+        {{- $globalImage := $.Values.global.image | default dict }}
+        {{- $serviceImage := $service.image | default dict }}
+        {{- $repository := $serviceImage.repository | default $globalImage.repository }}
+        {{- $tag := $serviceImage.tag | default $globalImage.tag }}
+        image: {{ $repository }}:{{ $tag }}
+        {{- $pullPolicy := $serviceImage.pullPolicy | default $globalImage.pullPolicy | default "IfNotPresent" }}
+        imagePullPolicy: {{ $pullPolicy }}
+        {{- $globalContainerSecurityContext := $.Values.global.containerSecurityContext | default dict }}
+        {{- $serviceContainerSecurityContext := $service.containerSecurityContext | default $globalContainerSecurityContext }}
+        {{- if $serviceContainerSecurityContext }}
+        securityContext:
+          {{- toYaml $serviceContainerSecurityContext | nindent 10 }}
+        {{- end }}
+        command: ["/bin/sh", "/scripts/extract-schema-version.sh"]
+        env:
+        {{- if eq $dbDriver "cassandra" }}
+        - name: VERSION_FILE
+          value: "/etc/cadence/schema/cassandra/version.go"
+        {{- else if eq $dbDriver "postgres" }}
+        - name: VERSION_FILE
+          value: "/etc/cadence/schema/postgres/version.go"
+        {{- else if eq $dbDriver "mysql" }}
+        - name: VERSION_FILE
+          value: "/etc/cadence/schema/mysql/version.go"
+        {{- end }}
+        volumeMounts:
+        - name: schema-scripts
+          mountPath: /scripts
+          readOnly: true
+        - name: versions-data
+          mountPath: /shared
+      - name: wait-for-schema
+        {{- if eq $dbDriver "cassandra" }}
+        image: {{ $.Values.schema.checkSchema.cassandra.image.repository }}:{{ $.Values.schema.checkSchema.cassandra.image.tag }}
+        imagePullPolicy: {{ $.Values.schema.checkSchema.cassandra.image.pullPolicy }}
+        command: ["/bin/sh", "/scripts/wait-schema-cassandra.sh"]
+        env:
+        - name: ES_ENABLED
+          value: {{ $.Values.config.persistence.elasticsearch.enabled | quote }}
+        # Basic connection parameters
+        - name: DB_HOST
+          value: {{ include "cadence.cassandraHost" $ | quote }}
+        - name: DB_PORT
+          value: {{ $.Values.config.persistence.database.cassandra.port | quote }}
+        - name: DB_NAME
+          value: {{ $.Values.config.persistence.database.cassandra.keyspace | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ $.Values.config.persistence.database.cassandra.visibilityKeyspace | quote }}
+        # Authentication parameters (conditional)
+        {{- if $.Values.config.persistence.database.cassandra.user }}
+        - name: DB_USER
+          value: {{ $.Values.config.persistence.database.cassandra.user | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.database.cassandra.password }}
+        - name: CASSANDRA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-{{ $serviceName }}-secrets
+              key: CASSANDRA_PASSWORD
+        {{- end }}
+        # TLS Configuration
+        - name: TLS_ENABLED
+          value: {{ $.Values.config.persistence.database.cassandra.tls.enabled | quote }}
+        {{- if $.Values.config.persistence.database.cassandra.tls.enabled }}
+        # SSL_CERTFILE environment variable (CA certificate)
+        {{- if $.Values.config.persistence.database.cassandra.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ $.Values.config.persistence.database.cassandra.tls.caFile | quote }}
+        {{- else if $.Values.config.persistence.database.cassandra.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index $.Values.config.persistence.database.cassandra.tls.caFiles 0 | quote }}
+        {{- end }}
+        # Client certificate for mutual TLS
+        {{- if $.Values.config.persistence.database.cassandra.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ $.Values.config.persistence.database.cassandra.tls.certFile | quote }}
+        {{- end }}
+        # Client private key for mutual TLS
+        {{- if $.Values.config.persistence.database.cassandra.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ $.Values.config.persistence.database.cassandra.tls.keyFile | quote }}
+        {{- end }}
+        # SSL_VALIDATE environment variable
+        - name: SSL_VALIDATE
+          value: {{ $.Values.config.persistence.database.cassandra.tls.enableHostVerification | quote }}
+        {{- end }}
+        {{- else if eq $dbDriver "postgres" }}
+        image: {{ $.Values.schema.checkSchema.postgres.image.repository }}:{{ $.Values.schema.checkSchema.postgres.image.tag }}
+        imagePullPolicy: {{ $.Values.schema.checkSchema.postgres.image.pullPolicy }}
+        command: ["/bin/sh", "/scripts/wait-schema-postgres.sh"]
+        env:
+        - name: ES_ENABLED
+          value: {{ $.Values.config.persistence.elasticsearch.enabled | quote }}
+        # Basic connection parameters
+        - name: DB_HOST
+          value: {{ include "cadence.sqlHost" $ | quote }}
+        - name: DB_PORT
+          value: {{ $.Values.config.persistence.database.postgres.port | default $.Values.config.persistence.database.sql.port | default 5432 | quote }}
+        - name: DB_NAME
+          value: {{ $.Values.config.persistence.database.sql.dbname | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ $.Values.config.persistence.database.sql.visibilityDbname | quote }}
+        - name: DB_USER
+          value: {{ $.Values.config.persistence.database.sql.user | quote }}
+        # Authentication parameters
+        {{- if $.Values.config.persistence.database.sql.password }}
+        - name: POSTGRES_PWD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-{{ $serviceName }}-secrets
+              key: POSTGRES_PWD
+        {{- end }}
+        # TLS Configuration
+        - name: TLS_ENABLED
+          value: {{ $.Values.config.persistence.database.sql.tls.enabled | quote }}
+        {{- if $.Values.config.persistence.database.sql.tls.enabled }}
+        # SSL Mode
+        - name: SSL_MODE
+          value: {{ $.Values.config.persistence.database.sql.tls.sslMode | default "require" | quote }}
+        # SSL_CERTFILE environment variable (CA certificate)
+        {{- if $.Values.config.persistence.database.sql.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ $.Values.config.persistence.database.sql.tls.caFile | quote }}
+        {{- else if $.Values.config.persistence.database.sql.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index $.Values.config.persistence.database.sql.tls.caFiles 0 | quote }}
+        {{- end }}
+        # Client certificate for mutual TLS
+        {{- if $.Values.config.persistence.database.sql.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ $.Values.config.persistence.database.sql.tls.certFile | quote }}
+        {{- end }}
+        # Client private key for mutual TLS
+        {{- if $.Values.config.persistence.database.sql.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ $.Values.config.persistence.database.sql.tls.keyFile | quote }}
+        {{- end }}
+        {{- end }}
+        {{- else if eq $dbDriver "mysql" }}
+        image: {{ $.Values.schema.checkSchema.mysql.image.repository }}:{{ $.Values.schema.checkSchema.mysql.image.tag }}
+        imagePullPolicy: {{ $.Values.schema.checkSchema.mysql.image.pullPolicy }}
+        command: ["/bin/sh", "/scripts/wait-schema-mysql.sh"]
+        env:
+        - name: ES_ENABLED
+          value: {{ $.Values.config.persistence.elasticsearch.enabled | quote }}
+        # Basic connection parameters
+        - name: DB_HOST
+          value: {{ include "cadence.sqlHost" $ | quote }}
+        - name: DB_PORT
+          value: {{ $.Values.config.persistence.database.mysql.port | default $.Values.config.persistence.database.sql.port | default 3306 | quote }}
+        - name: DB_NAME
+          value: {{ $.Values.config.persistence.database.sql.dbname | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ $.Values.config.persistence.database.sql.visibilityDbname | quote }}
+        - name: DB_USER
+          value: {{ $.Values.config.persistence.database.sql.user | quote }}
+        # Authentication parameters
+        {{- if $.Values.config.persistence.database.sql.password }}
+        - name: MYSQL_PWD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-{{ $serviceName }}-secrets
+              key: MYSQL_PWD
+        {{- end }}
+        # TLS Configuration
+        - name: TLS_ENABLED
+          value: {{ $.Values.config.persistence.database.sql.tls.enabled | quote }}
+        {{- if $.Values.config.persistence.database.sql.tls.enabled }}
+        # SSL Mode
+        - name: SSL_MODE
+          value: {{ $.Values.config.persistence.database.sql.tls.sslMode | default "require" | quote }}
+        # SSL_CERTFILE environment variable (CA certificate)
+        {{- if $.Values.config.persistence.database.sql.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ $.Values.config.persistence.database.sql.tls.caFile | quote }}
+        {{- else if $.Values.config.persistence.database.sql.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index $.Values.config.persistence.database.sql.tls.caFiles 0 | quote }}
+        {{- end }}
+        # Client certificate for mutual TLS
+        {{- if $.Values.config.persistence.database.sql.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ $.Values.config.persistence.database.sql.tls.certFile | quote }}
+        {{- end }}
+        # Client private key for mutual TLS
+        {{- if $.Values.config.persistence.database.sql.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ $.Values.config.persistence.database.sql.tls.keyFile | quote }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        volumeMounts:
+        - name: schema-scripts
+          mountPath: /scripts
+          readOnly: true
+        - name: versions-data
+          mountPath: /shared
+        {{- with $.Values.global.tls.volumeMounts }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if $.Values.config.persistence.elasticsearch.enabled }}
+      # ElasticSearch Schema Validation Init Container
+      - name: check-elasticsearch-schema
+        image: {{ $.Values.schema.checkSchema.elasticsearch.image.repository | default "alpine/curl" }}:{{ $.Values.schema.checkSchema.elasticsearch.image.tag | default "latest" }}
+        imagePullPolicy: {{ $.Values.schema.checkSchema.elasticsearch.image.pullPolicy | default "IfNotPresent" }}
+        command: ["/bin/sh", "/scripts/check-elasticsearch-schema.sh"]
+        env:
+        # Basic Elasticsearch connection parameters
+        - name: ES_HOST
+          value: {{ include "cadence.searchHost" $ | quote }}
+        - name: ES_PORT
+          value: {{ $.Values.config.persistence.elasticsearch.port | default 9200 | quote }}
+        - name: ES_PROTOCOL
+          value: {{ $.Values.config.persistence.elasticsearch.protocol | default "" | quote }}
+        - name: VISIBILITY_INDEX
+          value: {{ $.Values.config.persistence.elasticsearch.visibilityIndex | quote }}
+        - name: ES_VERSION
+          value: {{ $.Values.config.persistence.elasticsearch.version | quote }}
+        # Authentication parameters
+        {{- if $.Values.config.persistence.elasticsearch.user }}
+        - name: ES_USER
+          value: {{ $.Values.config.persistence.elasticsearch.user | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.elasticsearch.password }}
+        - name: ES_PWD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-{{ $serviceName }}-secrets
+              key: ES_PWD
+        {{- end }}
+        # TLS Configuration
+        - name: TLS_ENABLED
+          value: {{ $.Values.config.persistence.elasticsearch.tls.enabled | quote }}
+        {{- if $.Values.config.persistence.elasticsearch.tls.enabled }}
+        - name: ENABLE_HOST_VERIFICATION
+          value: {{ $.Values.config.persistence.elasticsearch.tls.enableHostVerification | quote }}
+        - name: REQUIRE_CLIENT_AUTH
+          value: {{ $.Values.config.persistence.elasticsearch.tls.requireClientAuth | quote }}
+        # CA certificate file
+        {{- if $.Values.config.persistence.elasticsearch.tls.caFile }}
+        - name: SSL_CA_FILE
+          value: {{ $.Values.config.persistence.elasticsearch.tls.caFile | quote }}
+        {{- else if $.Values.config.persistence.elasticsearch.tls.caFiles }}
+        - name: SSL_CA_FILE
+          value: {{ index $.Values.config.persistence.elasticsearch.tls.caFiles 0 | quote }}
+        {{- end }}
+        # Client certificate for mutual TLS
+        {{- if $.Values.config.persistence.elasticsearch.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ $.Values.config.persistence.elasticsearch.tls.certFile | quote }}
+        {{- end }}
+        # Client private key for mutual TLS
+        {{- if $.Values.config.persistence.elasticsearch.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ $.Values.config.persistence.elasticsearch.tls.keyFile | quote }}
+        {{- end }}
+        # Server name override
+        {{- if $.Values.config.persistence.elasticsearch.tls.serverName }}
+        - name: SSL_SERVER_NAME
+          value: {{ $.Values.config.persistence.elasticsearch.tls.serverName | quote }}
+        {{- end }}
+        {{- end }}
+        volumeMounts:
+        - name: schema-scripts
+          mountPath: /scripts
+          readOnly: true
+        {{- with $.Values.global.tls.volumeMounts }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
       containers:
-        - name: cadence-{{ $service }}
-          image: {{ $serviceCfg.image.repository }}:{{ $serviceCfg.image.tag }}
-          imagePullPolicy: Always
-          ports:
-            - name: rpc
-              containerPort: {{ $serviceCfg.port }}
-              protocol: TCP
-            {{- if $dot.Values.metrics.enabled }}
-            - name: {{ $dot.Values.metrics.portName }}
-              containerPort: {{ $dot.Values.metrics.port }}
-              protocol: TCP
-            {{- end }}
-             {{- if ne $service "worker" }}
-            - name: grpc
-              containerPort: {{ $serviceCfg.grpcPort }}
-              protocol: TCP
-            {{- end}}
-          volumeMounts:
-            - name: config
-              mountPath: /etc/cadence/config/dynamicconfig/config.yaml
-              subPath: dynamic_config.yaml
-          env:
-            - name: SERVICES
-              value: {{ $service }}
-            - name: BIND_ON_IP
-              value: 0.0.0.0
-            - name: BROADCAST_ADDRESS
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            - name: CASSANDRA_SEEDS
-              value:  {{ include "cassandra.endpoint" $dot }}
-            - name: PROMETHEUS_ENDPOINT
-              value: :9090
-            - name: DYNAMIC_CONFIG_FILE_PATH
-              value: config/dynamicconfig/development.yaml
-            - name: PRIMARY_FRONTEND_SERVICE
-              value: cadence-frontend.{{ $.Release.Namespace }}.svc.cluster.local
-            - name: LOG_LEVEL
-              value: {{ $.Values.log.level }}
-            - name: LOG_STDOUT
-              value: {{ $.Values.log.stdout | quote }}
-            - name: ENABLE_ES
-              value: "false"
-            - name: SKIP_SCHEMA_SETUP
-              value: "true"
-            - name: RINGPOP_BOOTSTRAP_MODE
-              value: dns
-            - name: RINGPOP_SEEDS
-              value: cadence-frontend-headless.{{ $.Release.Namespace }}.svc.cluster.local:{{ $.Values.frontend.port }},cadence-history-headless.{{ $.Release.Namespace }}.svc.cluster.local:{{ $.Values.history.port }},cadence-matching-headless.{{ $.Release.Namespace }}.svc.cluster.local:{{ $.Values.matching.port }},cadence-worker-headless.{{ $.Release.Namespace }}.svc.cluster.local:{{ $.Values.worker.port }}
-
-          resources:
-            limits:
-              cpu: {{ $serviceCfg.cpu.limit }}
-              memory: {{ $serviceCfg.memory.limit }}
-            requests:
-              cpu: {{ $serviceCfg.cpu.request }}
-              memory: {{ $serviceCfg.memory.request }}
-      volumes:
+      {{- if and $.Values.cloudSqlProxy.enabled $.Values.cloudSqlProxy.container }}
+      - {{- toYaml $.Values.cloudSqlProxy.container | nindent 8 }}
+      {{- end }}
+      - name: cadence-{{ $serviceName }}
+        {{- $globalImage := $.Values.global.image | default dict }}
+        {{- $serviceImage := $service.image | default dict }}
+        {{- $repository := $serviceImage.repository | default $globalImage.repository }}
+        {{- $tag := $serviceImage.tag | default $globalImage.tag }}
+        image: {{ $repository }}:{{ $tag }}
+        {{- $pullPolicy := $serviceImage.pullPolicy | default $globalImage.pullPolicy | default "IfNotPresent" }}
+        imagePullPolicy: {{ $pullPolicy }}
+        {{- $globalContainerSecurityContext := $.Values.global.containerSecurityContext | default dict }}
+        {{- $serviceContainerSecurityContext := $service.containerSecurityContext | default $globalContainerSecurityContext }}
+        {{- if $serviceContainerSecurityContext }}
+        securityContext:
+          {{- toYaml $serviceContainerSecurityContext | nindent 10 }}
+        {{- end }}
+        ports:
+        - name: rpc
+          containerPort: {{ $service.port }}
+          protocol: TCP
+        {{- if ne $serviceName "worker" }}
+        - name: grpc
+          containerPort: {{ $service.grpcPort }}
+          protocol: TCP
+        {{- end }}
+        {{- if $.Values.metrics.enabled }}
+        - name: {{ $.Values.metrics.portName | default "metrics" }}
+          containerPort: {{ $.Values.metrics.port | default 9090 }}
+          protocol: TCP
+        {{- end }}
+        volumeMounts:
         - name: config
-          configMap:
-            name: cadence-configmap
----
+          mountPath: /etc/cadence/config_template.yaml
+          subPath: config_template.yaml
+        - name: config
+          mountPath: {{ $.Values.config.dynamicConfig.filebased.filepath | default "/etc/cadence/dynamicconfig/config.yaml" }}
+          subPath: dynamic_config.yaml
+        {{- with $.Values.global.tls.volumeMounts }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        env:
+        - name: SERVICES
+          value: {{ $serviceName }}
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        {{- if $.Values.config.log.useEnvVars }}
+        {{- $globalLog := $.Values.global.log | default dict }}
+        {{- $serviceLog := $service.log | default $globalLog }}
+        - name: LOG_LEVEL
+          value: {{ $serviceLog.level | default "info" | quote }}
+        - name: LOG_STDOUT
+          value: {{ $serviceLog.stdout | default true | quote }}
+        {{- end }}
+        {{- $globalEnv := $.Values.global.env | default list }}
+        {{- $serviceEnv := $service.env | default list }}
+        {{- $mergedEnv := concat $globalEnv $serviceEnv }}
+        {{- if $mergedEnv }}
+        {{- toYaml $mergedEnv | nindent 8 }}
+        {{- end }}
+        {{- $globalSecrets := $.Values.global.secretEnv | default list }}
+        {{- $serviceSecrets := $service.secretEnv | default list }}
+        {{- $userSecrets := concat $globalSecrets $serviceSecrets -}}
+        {{- include "cadence.databaseSecrets" $ -}}
+        {{- $databaseSecrets := $.databaseSecrets | default list -}}
+        {{- $mergedSecrets := concat $userSecrets $databaseSecrets -}}
+        {{- if $mergedSecrets }}
+        envFrom:
+        - secretRef:
+            name: {{ include "cadence.fullname" $ }}-{{ $serviceName }}-secrets
+        {{- end }}
+        {{- with $service.resources }}
+        resources:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- if ne $serviceName "worker" }}
+        livenessProbe:
+          initialDelaySeconds: 15
+          periodSeconds: 5
+          timeoutSeconds: 10
+          failureThreshold: 20
+          tcpSocket:
+            port: grpc
+        {{- end }}
+      volumes:
+      - name: schema-scripts
+        configMap:
+          name: {{ include "cadence.fullname" $ }}-schema-scripts
+          defaultMode: 0555
+      - name: config
+        configMap:
+          name: {{ include "cadence.fullname" $ }}-configmap
+      - name: versions-data
+        emptyDir: {}
+      {{- with $.Values.global.tls.volumes }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
 {{- end }}

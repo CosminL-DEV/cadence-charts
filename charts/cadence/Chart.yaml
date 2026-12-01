@@ -1,10 +1,12 @@
 apiVersion: v2
 name: cadence
-version: 0.1.7
-appVersion: "1.2.16"
+version: 1.6.7
+appVersion: v1.4.1
+# Requires Kubernetes 1.29+ for native sidecar init containers (Cloud SQL Proxy)
+kubeVersion: ">=1.29.0-0"
 
 description: |
-  Cadence is a distributed, scalable, durable, and highly available orchestration engine 
+  Cadence is a distributed, scalable, durable, and highly available orchestration engine
   to execute asynchronous long-running business logic in a scalable and resilient way.
   This chart deploys Uber Cadence server components and web UI.
 
@@ -26,3 +28,29 @@ sources:
 maintainers:
   - name: Cadence Community
     url: https://github.com/cadence-workflow/cadence-charts
+
+dependencies:
+  - name: cassandra
+    version: 11.x.x
+    repository: oci://registry-1.docker.io/bitnamicharts
+    condition: cassandra.enabled
+  - name: postgresql
+    version: 16.x.x
+    repository: oci://registry-1.docker.io/bitnamicharts
+    condition: postgresql.enabled
+  - name: mysql
+    version: 12.x.x
+    repository: oci://registry-1.docker.io/bitnamicharts
+    condition: mysql.enabled
+  - name: elasticsearch
+    version: 21.6.x
+    repository: oci://registry-1.docker.io/bitnamicharts
+    condition: elasticsearch.enabled
+  - name: opensearch
+    version: 2.x.x
+    repository: https://opensearch-project.github.io/helm-charts/
+    condition: opensearch.enabled
+  - name: kafka
+    version: 30.x.x
+    repository: oci://registry-1.docker.io/bitnamicharts
+    condition: kafka.enabled

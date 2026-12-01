@@ -1,0 +1,382 @@
+{{- if .Values.schema.serverJob.enabled -}}
+{{- $dbDriver := .Values.config.persistence.database.driver }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "cadence.fullname" . }}-schema-server
+  labels:
+    {{- include "cadence.labels" . | nindent 4 }}
+    app.kubernetes.io/component: schema-server
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 60
+  template:
+    metadata:
+      labels:
+        {{- include "cadence.labels" . | nindent 8 }}
+        app.kubernetes.io/component: schema-server
+    spec:
+      {{- if $.Values.serviceAccount.create }}
+      serviceAccountName: {{ include "cadence.serviceAccountName" $ }}
+      {{- end }}
+      {{- $globalImagePullSecrets := $.Values.global.imagePullSecrets | default list }}
+      {{- $schemaImagePullSecrets := $.Values.frontend.imagePullSecrets | default list }}
+      {{- $mergedImagePullSecrets := concat $globalImagePullSecrets $schemaImagePullSecrets }}
+      {{- if $mergedImagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml $mergedImagePullSecrets | nindent 8 }}
+      {{- end }}
+      {{- $globalNodeSelector := $.Values.global.nodeSelector | default dict }}
+      {{- $schemaNodeSelector := $.Values.schema.serverJob.nodeSelector | default $globalNodeSelector }}
+      {{- if $schemaNodeSelector }}
+      nodeSelector:
+        {{- toYaml $schemaNodeSelector | nindent 8 }}
+      {{- end }}
+      {{- $globalAffinity := $.Values.global.affinity | default dict }}
+      {{- $schemaAffinity := $.Values.schema.serverJob.affinity | default $globalAffinity }}
+      {{- if $schemaAffinity }}
+      affinity:
+        {{- toYaml $schemaAffinity | nindent 8 }}
+      {{- end }}
+      {{- $globalTolerations := $.Values.global.tolerations | default list }}
+      {{- $schemaTolerations := $.Values.schema.serverJob.tolerations | default $globalTolerations }}
+      {{- if $schemaTolerations }}
+      tolerations:
+        {{- toYaml $schemaTolerations | nindent 8 }}
+      {{- end }}
+      {{- $globalPodSecurityContext := $.Values.global.podSecurityContext | default dict }}
+      {{- $schemaPodSecurityContext := $.Values.schema.serverJob.podSecurityContext | default $globalPodSecurityContext }}
+      {{- if $schemaPodSecurityContext }}
+      securityContext:
+        {{- toYaml $schemaPodSecurityContext | nindent 8 }}
+      {{- end }}
+      restartPolicy: OnFailure
+      initContainers:
+      {{- if and $.Values.cloudSqlProxy.enabled $.Values.cloudSqlProxy.initContainer }}
+      - {{- toYaml $.Values.cloudSqlProxy.initContainer | nindent 8 }}
+      {{- end }}
+      - name: wait-for-database
+        {{- if eq $dbDriver "cassandra" }}
+        image: {{ $.Values.schema.checkSchema.cassandra.image.repository }}:{{ $.Values.schema.checkSchema.cassandra.image.tag }}
+        imagePullPolicy: {{ $.Values.schema.checkSchema.cassandra.image.pullPolicy }}
+        {{- with $.Values.schema.checkSchema.cassandra.containerSecurityContext }}
+        securityContext:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        command: ["/bin/sh", "/scripts/wait-cassandra.sh"]
+        env:
+        - name: ES_ENABLED
+          value: {{ $.Values.config.persistence.elasticsearch.enabled | quote }}
+        - name: DB_HOST
+          value: {{ include "cadence.cassandraHost" $ | quote }}
+        - name: DB_PORT
+          value: {{ $.Values.config.persistence.database.cassandra.port | quote }}
+        - name: DB_NAME
+          value: {{ $.Values.config.persistence.database.cassandra.keyspace | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ $.Values.config.persistence.database.cassandra.visibilityKeyspace | quote }}
+        {{- if $.Values.config.persistence.database.cassandra.user }}
+        - name: DB_USER
+          value: {{ $.Values.config.persistence.database.cassandra.user | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.database.cassandra.password }}
+        - name: CASSANDRA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-frontend-secrets
+              key: CASSANDRA_PASSWORD
+        {{- end }}
+        - name: TLS_ENABLED
+          value: {{ $.Values.config.persistence.database.cassandra.tls.enabled | quote }}
+        {{- if $.Values.config.persistence.database.cassandra.tls.enabled }}
+        {{- if $.Values.config.persistence.database.cassandra.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ $.Values.config.persistence.database.cassandra.tls.caFile | quote }}
+        {{- else if $.Values.config.persistence.database.cassandra.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index $.Values.config.persistence.database.cassandra.tls.caFiles 0 | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.database.cassandra.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ $.Values.config.persistence.database.cassandra.tls.certFile | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.database.cassandra.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ $.Values.config.persistence.database.cassandra.tls.keyFile | quote }}
+        {{- end }}
+        - name: SSL_VALIDATE
+          value: {{ $.Values.config.persistence.database.cassandra.tls.enableHostVerification | quote }}
+        {{- end }}
+        {{- else if eq $dbDriver "postgres" }}
+        image: {{ $.Values.schema.checkSchema.postgres.image.repository }}:{{ $.Values.schema.checkSchema.postgres.image.tag }}
+        imagePullPolicy: {{ $.Values.schema.checkSchema.postgres.image.pullPolicy }}
+        {{- with $.Values.schema.checkSchema.postgres.containerSecurityContext }}
+        securityContext:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        command: ["/bin/sh", "/scripts/wait-postgres.sh"]
+        env:
+        - name: ES_ENABLED
+          value: {{ $.Values.config.persistence.elasticsearch.enabled | quote }}
+        - name: DB_HOST
+          value: {{ include "cadence.sqlHost" $ | quote }}
+        - name: DB_PORT
+          value: {{ $.Values.config.persistence.database.postgres.port | default $.Values.config.persistence.database.sql.port | default 5432 | quote }}
+        - name: DB_NAME
+          value: {{ $.Values.config.persistence.database.sql.dbname | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ $.Values.config.persistence.database.sql.visibilityDbname | quote }}
+        - name: DB_USER
+          value: {{ $.Values.config.persistence.database.sql.user | quote }}
+        {{- if $.Values.config.persistence.database.sql.password }}
+        - name: POSTGRES_PWD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-frontend-secrets
+              key: POSTGRES_PWD
+        {{- end }}
+        - name: TLS_ENABLED
+          value: {{ $.Values.config.persistence.database.sql.tls.enabled | quote }}
+        {{- if $.Values.config.persistence.database.sql.tls.enabled }}
+        - name: SSL_MODE
+          value: {{ $.Values.config.persistence.database.sql.tls.sslMode | default "require" | quote }}
+        {{- if $.Values.config.persistence.database.sql.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ $.Values.config.persistence.database.sql.tls.caFile | quote }}
+        {{- else if $.Values.config.persistence.database.sql.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index $.Values.config.persistence.database.sql.tls.caFiles 0 | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.database.sql.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ $.Values.config.persistence.database.sql.tls.certFile | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.database.sql.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ $.Values.config.persistence.database.sql.tls.keyFile | quote }}
+        {{- end }}
+        {{- end }}
+        {{- else if eq $dbDriver "mysql" }}
+        image: {{ $.Values.schema.checkSchema.mysql.image.repository }}:{{ $.Values.schema.checkSchema.mysql.image.tag }}
+        imagePullPolicy: {{ $.Values.schema.checkSchema.mysql.image.pullPolicy }}
+        {{- with $.Values.schema.checkSchema.mysql.containerSecurityContext }}
+        securityContext:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        command: ["/bin/sh", "/scripts/wait-mysql.sh"]
+        env:
+        - name: ES_ENABLED
+          value: {{ $.Values.config.persistence.elasticsearch.enabled | quote }}
+        - name: DB_HOST
+          value: {{ include "cadence.sqlHost" $ | quote }}
+        - name: DB_PORT
+          value: {{ $.Values.config.persistence.database.mysql.port | default $.Values.config.persistence.database.sql.port | default 3306 | quote }}
+        - name: DB_NAME
+          value: {{ $.Values.config.persistence.database.sql.dbname | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ $.Values.config.persistence.database.sql.visibilityDbname | quote }}
+        - name: DB_USER
+          value: {{ $.Values.config.persistence.database.sql.user | quote }}
+        {{- if $.Values.config.persistence.database.sql.password }}
+        - name: MYSQL_PWD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-frontend-secrets
+              key: MYSQL_PWD
+        {{- end }}
+        - name: TLS_ENABLED
+          value: {{ $.Values.config.persistence.database.sql.tls.enabled | quote }}
+        {{- if $.Values.config.persistence.database.sql.tls.enabled }}
+        - name: SSL_MODE
+          value: {{ $.Values.config.persistence.database.sql.tls.sslMode | default "require" | quote }}
+        {{- if $.Values.config.persistence.database.sql.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ $.Values.config.persistence.database.sql.tls.caFile | quote }}
+        {{- else if $.Values.config.persistence.database.sql.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index $.Values.config.persistence.database.sql.tls.caFiles 0 | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.database.sql.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ $.Values.config.persistence.database.sql.tls.certFile | quote }}
+        {{- end }}
+        {{- if $.Values.config.persistence.database.sql.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ $.Values.config.persistence.database.sql.tls.keyFile | quote }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        volumeMounts:
+        - name: schema-scripts
+          mountPath: /scripts
+          readOnly: true
+        {{- with $.Values.global.tls.volumeMounts }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      containers:
+      - name: cadence-schema-server
+        {{- $globalImage := .Values.global.image | default dict }}
+        {{- $schemaImage := $.Values.frontend.image | default dict }}
+        {{- $repository := $schemaImage.repository | default $globalImage.repository }}
+        {{- $tag := $schemaImage.tag | default $globalImage.tag }}
+        image: {{ $repository }}:{{ $tag }}
+        {{- $pullPolicy := $schemaImage.pullPolicy | default $globalImage.pullPolicy | default "IfNotPresent" }}
+        imagePullPolicy: {{ $pullPolicy }}
+        {{- $globalContainerSecurityContext := $.Values.global.containerSecurityContext | default dict }}
+        {{- $schemaContainerSecurityContext := $.Values.schema.serverJob.containerSecurityContext | default $globalContainerSecurityContext }}
+        {{- if $schemaContainerSecurityContext }}
+        securityContext:
+          {{- toYaml $schemaContainerSecurityContext | nindent 10 }}
+        {{- end }}
+        command: ["/bin/sh", "/scripts/setup-{{ $dbDriver }}.sh"]
+        env:
+        - name: DB_DRIVER
+          value: {{ $dbDriver | quote }}
+        - name: CADENCE_HOME
+          value: "/etc/cadence"
+        - name: ES_ENABLED
+          value: {{ .Values.config.persistence.elasticsearch.enabled | quote }}
+        {{- if eq $dbDriver "cassandra" }}
+        - name: DB_HOST
+          value: {{ include "cadence.cassandraHost" $ | quote }}
+        - name: DB_NAME
+          value: {{ .Values.config.persistence.database.cassandra.keyspace | quote }}
+        - name: PROTOCOL_VERSION
+          value: {{ .Values.config.persistence.database.cassandra.protoVersion | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ .Values.config.persistence.database.cassandra.visibilityKeyspace | quote }}
+        - name: REPLICATION_FACTOR
+          value: {{ .Values.config.persistence.database.cassandra.replicationFactor | default 1 | quote }}
+        - name: DATA_CENTER
+          value: {{ .Values.config.persistence.database.cassandra.datacenter | quote }}
+        - name: ALLOWED_AUTHENTICATORS
+          value: {{ if .Values.config.persistence.database.cassandra.allowedAuthenticators }}{{ range $index, $auth := .Values.config.persistence.database.cassandra.allowedAuthenticators }}{{ if $index }} {{ end }}--aa {{ $auth }}{{ end }}{{ else }}--aa org.apache.cassandra.auth.PasswordAuthenticator{{ end }}
+        {{- if .Values.config.persistence.database.cassandra.user }}
+        - name: DB_USER
+          value: {{ .Values.config.persistence.database.cassandra.user | quote }}
+        {{- end }}
+        {{- if .Values.config.persistence.database.cassandra.password }}
+        - name: CASSANDRA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-frontend-secrets
+              key: CASSANDRA_PASSWORD
+        {{- end }}
+        - name: TLS_ENABLED
+          value: {{ .Values.config.persistence.database.cassandra.tls.enabled | quote }}
+        {{- if .Values.config.persistence.database.cassandra.tls.enabled }}
+        {{- if .Values.config.persistence.database.cassandra.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ .Values.config.persistence.database.cassandra.tls.caFile | quote }}
+        {{- else if .Values.config.persistence.database.cassandra.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index .Values.config.persistence.database.cassandra.tls.caFiles 0 | quote }}
+        {{- end }}
+        {{- if .Values.config.persistence.database.cassandra.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ .Values.config.persistence.database.cassandra.tls.certFile | quote }}
+        {{- end }}
+        {{- if .Values.config.persistence.database.cassandra.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ .Values.config.persistence.database.cassandra.tls.keyFile | quote }}
+        {{- end }}
+        - name: CASSANDRA_TLS_SERVER_NAME
+          value: {{ .Values.config.persistence.database.cassandra.tls.serverName | quote }}
+        {{- end }}
+        {{- else if eq $dbDriver "postgres" }}
+        - name: DB_HOST
+          value: {{ include "cadence.sqlHost" . | quote }}
+        - name: DB_PORT
+          value: {{ .Values.config.persistence.database.postgres.port | default .Values.config.persistence.database.sql.port | default 5432 | quote }}
+        - name: DB_NAME
+          value: {{ .Values.config.persistence.database.sql.dbname | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ .Values.config.persistence.database.sql.visibilityDbname | quote }}
+        - name: DB_USER
+          value: {{ .Values.config.persistence.database.sql.user | quote }}
+        {{- if $.Values.config.persistence.database.sql.password }}
+        - name: POSTGRES_PWD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-frontend-secrets
+              key: POSTGRES_PWD
+        {{- end }}
+        - name: TLS_ENABLED
+          value: {{ .Values.config.persistence.database.sql.tls.enabled | quote }}
+        {{- if .Values.config.persistence.database.sql.tls.enabled }}
+        {{- if .Values.config.persistence.database.sql.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ .Values.config.persistence.database.sql.tls.caFile | quote }}
+        {{- else if .Values.config.persistence.database.sql.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index .Values.config.persistence.database.sql.tls.caFiles 0 | quote }}
+        {{- end }}
+        {{- if .Values.config.persistence.database.sql.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ .Values.config.persistence.database.sql.tls.certFile | quote }}
+        {{- end }}
+        {{- if .Values.config.persistence.database.sql.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ .Values.config.persistence.database.sql.tls.keyFile | quote }}
+        {{- end }}
+        {{- end }}
+        {{- else if eq $dbDriver "mysql" }}
+        - name: DB_HOST
+          value: {{ include "cadence.sqlHost" . | quote }}
+        - name: DB_PORT
+          value: {{ .Values.config.persistence.database.mysql.port | default .Values.config.persistence.database.sql.port | default 3306 | quote }}
+        - name: DB_NAME
+          value: {{ .Values.config.persistence.database.sql.dbname | quote }}
+        - name: DB_VISIBILITY_NAME
+          value: {{ .Values.config.persistence.database.sql.visibilityDbname | quote }}
+        - name: DB_USER
+          value: {{ .Values.config.persistence.database.sql.user | quote }}
+        {{- if $.Values.config.persistence.database.sql.password }}
+        - name: MYSQL_PWD
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "cadence.fullname" $ }}-frontend-secrets
+              key: MYSQL_PWD
+        {{- end }}
+        - name: TLS_ENABLED
+          value: {{ .Values.config.persistence.database.sql.tls.enabled | quote }}
+        {{- if .Values.config.persistence.database.sql.tls.enabled }}
+        {{- if .Values.config.persistence.database.sql.tls.caFile }}
+        - name: SSL_CERTFILE
+          value: {{ .Values.config.persistence.database.sql.tls.caFile | quote }}
+        {{- else if .Values.config.persistence.database.sql.tls.caFiles }}
+        - name: SSL_CERTFILE
+          value: {{ index .Values.config.persistence.database.sql.tls.caFiles 0 | quote }}
+        {{- end }}
+        {{- if .Values.config.persistence.database.sql.tls.certFile }}
+        - name: SSL_CLIENT_CERT
+          value: {{ .Values.config.persistence.database.sql.tls.certFile | quote }}
+        {{- end }}
+        {{- if .Values.config.persistence.database.sql.tls.keyFile }}
+        - name: SSL_CLIENT_KEY
+          value: {{ .Values.config.persistence.database.sql.tls.keyFile | quote }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        volumeMounts:
+        - name: schema-scripts
+          mountPath: /scripts
+          readOnly: true
+        {{- with .Values.global.tls.volumeMounts }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.schema.resources }}
+        resources:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      volumes:
+      - name: schema-scripts
+        configMap:
+          name: {{ include "cadence.fullname" . }}-schema-scripts
+          defaultMode: 0555
+      {{- with .Values.global.tls.volumes }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+{{- end }}
